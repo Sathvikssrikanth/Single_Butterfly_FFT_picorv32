@@ -1,2 +1,217 @@
-# Single_Butterfly_FFT_picorv32
-16-Point FFT Hardware Accelerator using CORDIC  integrated with PicoRV32 
+# 16-Point FFT Hardware Accelerator using CORDIC, integrated with PicoRV32
+
+A 16-point radix-2 decimation-in-time (DIT) FFT accelerator written in Verilog, attached to a [PicoRV32](https://github.com/YosysHQ/picorv32) RISC-V core through the **PCPI** (Pico Co-Processor Interface). Twiddle-factor multiplication is done with a pipelined **CORDIC** rotation engine instead of complex multipliers, and the CPU drives the accelerator with four custom instructions.
+
+---
+
+## Highlights
+
+- **Single reused butterfly**: one butterfly unit is time-multiplexed across all 32 butterflies (4 stages × 8), keeping area small.
+- **CORDIC twiddle rotation**: 16-iteration pipelined shift-and-add rotator with quadrant pre-rotation, so angles beyond ±π/2 are handled.
+- **Fixed point**: data in **Q1.15**, phase in **Q3.13** (range ±4 rad).
+- **Custom RISC-V instructions** on the CUSTOM-1 opcode to load samples, run the FFT, and read results.
+- **~675 cycles** for the FFT core vs **20,631 cycles** for a software FFT on the same PicoRV32.
+- Verified against MATLAB and a standalone self-checking-style testbench (impulse, DC, tones, complex exponential, shifted impulses).
+
+---
+
+## Repository structure
+
+```
+.
+├── rtl/
+│   ├── cordic_engine.v     # Pipelined 16-stage CORDIC rotator (Q1.15 data, Q3.13 phase)
+│   ├── fft_butterfly.v     # Radix-2 butterfly: P = A + W·B, Q = A − W·B (W·B via CORDIC)
+│   ├── fft16_top.v         # 16-point FFT controller: bit-reversal load, RAM, stage/butterfly FSM
+│   ├── pcpi_fft.v          # PCPI wrapper decoding the custom FFT instructions
+│   └── picorv32.v          # PicoRV32 core, extended with ENABLE_PCPI_FFT
+├── tb/
+│   ├── tb_fft16.v          # Standalone FFT testbench (no CPU)
+│   └── tb_picorv32.v       # Full system: PicoRV32 + FFT + Block RAM ROM/RAM
+├── docs/
+│   └── HDL_course_project_report.pdf
+└── firmware/               # C application, start.S, linker script, Makefile, bin2coe.py
+```
+
+> Adjust the paths above to match how you lay out the repo. The firmware sources (`fft_main.c`, `start.S`, `riscv32i.ld`, `Makefile`, `bin2coe.py`, `bin2memhex.py`) are referenced in the report and should be added under `firmware/`.
+
+---
+
+## Architecture
+
+```
+            ┌──────────────────────────── PicoRV32 ────────────────────────────┐
+            │  C program ──► custom insn (opcode 0x2B) ──► PCPI bus            │
+            └──────────────────────────────────┬───────────────────────────────┘
+                                               │ pcpi_valid / insn / rs1 / rs2
+                                               ▼
+                                         ┌───────────┐
+                                         │ pcpi_fft  │  input buffer (16 × Re/Im)
+                                         └─────┬─────┘
+                                start, din_re/im │ ▲ dout_re/im, done
+                                               ▼ │
+                                         ┌───────────┐
+                                         │ fft16_top │  bit-reverse load → 16-word RAM
+                                         │   FSM     │  IDLE → LOAD → EXEC → FINISH
+                                         └─────┬─────┘
+                                               ▼
+                                       ┌──────────────┐
+                                       │fft_butterfly │  A delayed 17 cycles
+                                       │  B × 1/K ──► │──► cordic_engine (rotate by θ)
+                                       └──────────────┘
+```
+
+### CORDIC engine (`cordic_engine.v`)
+
+Rotates `(x, y)` by `phase_in` using the standard rotation-mode equations:
+
+```
+x[i+1] = x[i] − d[i] · (y[i] >>> i)
+y[i+1] = y[i] + d[i] · (x[i] >>> i)
+z[i+1] = z[i] − d[i] · atan(2^−i)        d[i] = +1 if z[i] ≥ 0 else −1
+```
+
+- Stage 0 pre-rotates by ±90° when |θ| > π/2, bringing the angle into the convergence range.
+- Internal width is `DW + ITER` = 32 bits to absorb the right shifts without losing precision.
+- The arctangent table is stored in Q3.13 (e.g. atan(1) = 0.7854 rad → 6434).
+- The CORDIC gain K ≈ 1.6468 is **not** removed inside the engine; it is compensated in the butterfly.
+
+### Butterfly (`fft_butterfly.v`)
+
+- B is pre-scaled by 1/K ≈ 0.6073 (`16'h4DBA` in Q1.15) before entering the CORDIC, so the rotated output is W·B at unit gain.
+- A is delayed by 17 cycles to line up with the CORDIC output.
+- Outputs `P = A + W·B` and `Q = A − W·B` are registered when the CORDIC result is valid.
+
+### FFT controller (`fft16_top.v`)
+
+| State | Action |
+|---|---|
+| `IDLE` | Wait for a `start` pulse |
+| `LOAD` | Copy all 16 samples into the internal RAM in **bit-reversed order** (1 cycle) |
+| `EXEC` | Run 32 butterflies sequentially, 21 cycles each (17 CORDIC + 4 control) = 672 cycles; results are written back in place |
+| `FINISH` | Copy RAM to `dout_re` / `dout_im` and pulse `done` for one cycle |
+
+Butterfly pairs and twiddle angles per stage are generated by lookup functions:
+
+| Stage | Pair spacing | Twiddle angles (rad) |
+|---|---|---|
+| 0 | 1 | 0 |
+| 1 | 2 | 0, −π/2 |
+| 2 | 4 | 0, −π/4, −π/2, −3π/4 |
+| 3 | 8 | 0, −π/8, −π/4, … , −7π/8 |
+
+---
+
+## Custom instructions
+
+All instructions use the RISC-V **CUSTOM-1** opcode `0101011` (0x2B). The sample pair index (0–7) is carried in `insn[27:25]`. Each 32-bit register holds one complex sample as `{Re[31:16], Im[15:0]}`, both Q1.15.
+
+| Name | funct3 | Operands | Behaviour |
+|---|---|---|---|
+| `fft_load` | `001` | rs1, rs2, pair | `rs1` → sample `2·pair`, `rs2` → sample `2·pair+1` |
+| `fft_exec` | `000` | none | Pulses `start`, stalls the CPU (`pcpi_wait`) until `done` |
+| `fft_read_a` | `011` | rd, pair | `rd` ← output sample `2·pair` |
+| `fft_read_b` | `100` | rd, pair | `rd` ← output sample `2·pair+1` |
+
+A full transform is therefore 8 × `fft_load`, 1 × `fft_exec`, then 8 × (`fft_read_a` + `fft_read_b`).
+
+Example using GNU assembler `.insn` (the pair index goes in the funct7 field, whose low 3 bits are `insn[27:25]`):
+
+```c
+#define FFT_LOAD(pair, a, b) \
+    asm volatile (".insn r 0x2B, 0x1, %0, x0, %1, %2" :: "i"(pair), "r"(a), "r"(b))
+#define FFT_EXEC() \
+    asm volatile (".insn r 0x2B, 0x0, 0, x0, x0, x0")
+#define FFT_READ_A(pair, out) \
+    asm volatile (".insn r 0x2B, 0x3, %1, %0, x0, x0" : "=r"(out) : "i"(pair))
+#define FFT_READ_B(pair, out) \
+    asm volatile (".insn r 0x2B, 0x4, %1, %0, x0, x0" : "=r"(out) : "i"(pair))
+```
+
+---
+
+## Getting started
+
+### Requirements
+
+- Xilinx **Vivado** (simulation, synthesis, Block Memory Generator)
+- **RISC-V GNU toolchain** for RV32I (`riscv32-unknown-elf-gcc`, tested with GCC 8.2.0)
+- MATLAB (optional, for reference outputs)
+
+### 1. Standalone FFT simulation
+
+Add `cordic_engine.v`, `fft_butterfly.v`, `fft16_top.v` and `tb_fft16.v` to a Vivado simulation set and run `tb_fft16_top`. It prints all 16 bins for each test:
+
+| Test | Input | Expected |
+|---|---|---|
+| 1 | Impulse x[0] = 1.0 | Flat spectrum, all bins Re ≈ 32767 |
+| 2 | DC, x[n] = 1024 | Bin 0 = 16384, rest ≈ 0 |
+| 3 | Cosine at bin 2 | Peaks at bins 2 and 14 (8192), rest ≈ 0 |
+| 7 | Impulse at n = 4 | Magnitude 1024, phase steps −π/2 per bin |
+| 8 | Complex exponential at bin 5 | Single peak at bin 5, no mirror |
+| 9 | Impulse at n = 1 | Magnitude 1024, phase steps −π/8 per bin (exercises every stage-3 twiddle) |
+| 10 | Purely imaginary ramp | Re/Im swapped and negated vs. a real input |
+
+### 2. Build the firmware
+
+```bash
+cd firmware
+make          # produces firmware.elf, firmware.bin, firmware.hex, firmware.coe
+make dump     # disassembly via riscv32-unknown-elf-objdump
+```
+
+### 3. Full system simulation
+
+1. In Vivado, create two Block Memory Generator IPs:
+   - `blk_mem_gen_0`: instruction ROM, initialised with `firmware.coe`
+   - `blk_mem_gen_1`: data RAM
+2. Add all RTL files plus `tb_picorv32.v` and run `tb_picorv32`.
+3. Memory map used by the testbench: `0x0000_xxxx` → ROM, `0x0001_xxxx` → RAM, anything else returns `0xDEADBEEF`.
+
+PicoRV32 is instantiated with `ENABLE_PCPI = 1`, `ENABLE_REGS_16_31 = 1`, `BARREL_SHIFTER = 1` and `ENABLE_PCPI_FFT = 1`.
+
+---
+
+## Results
+
+### Functional verification
+
+The system was simulated with the 16-sample input from the report and compared against MATLAB. Large-magnitude bins agree closely (for example bin 1: `0x3B29 / 0xE780` vs MATLAB `0x3B22 / 0xE782`); near-zero bins differ by a few LSBs, which is expected from fixed-point rounding through four stages of CORDIC.
+
+### Performance
+
+| Implementation | Cycles |
+|---|---|
+| Software FFT in C on PicoRV32 | 20,631 (since reset) |
+| CORDIC FFT accelerator (core compute) | ~675 |
+
+The accelerator figure covers the FFT computation itself; the 16 load and 16 read instructions add a small fixed overhead on top.
+
+### Power and resources (Pynq-Z2, post-synthesis estimates)
+
+| Metric | CORDIC FFT | Multiplier FFT |
+|---|---|---|
+| Dynamic power excl. I/O | 48.6 W | 84.4 W |
+| Slice LUTs | 2,405 | 1,815 |
+| Slice registers | 2,569 | 2,244 |
+| DSP48 | 2 | 31 |
+
+The CORDIC design trades a moderate increase in LUTs/flip-flops (mostly the 16-stage pipeline) for a 15× reduction in DSP usage and lower estimated power. The two remaining DSPs are the 1/K gain-compensation multiplies in the butterfly.
+
+> **Caveat on the power numbers:** these are vectorless, synthesis-level Vivado estimates for `fft16_top` synthesized as a top-level design, so its 1,028 I/O pins exceed the 125 available and the junction temperature limit is exceeded. Treat them as a *relative* comparison between the two architectures, not as real power figures. A meaningful absolute number needs the accelerator synthesized inside the full SoC (or out-of-context), with constraints and simulation-based switching activity.
+
+---
+
+## Possible improvements
+
+- Remove the last two DSPs by folding the 1/K gain into a shift-and-add constant multiplier.
+- Overlap butterflies in the CORDIC pipeline (one issue per cycle instead of one per 21 cycles) for roughly a 20× faster EXEC phase.
+- Add block-floating-point or per-stage scaling to avoid overflow for full-scale inputs.
+- Memory-mapped or DMA-style loading to reduce the instruction overhead for larger FFT sizes.
+
+---
+
+## Acknowledgements
+
+- [PicoRV32](https://github.com/YosysHQ/picorv32) by Claire Xenia Wolf (ISC license), extended here with an FFT PCPI core.
+- EE 721 course staff, IIT Bombay.
